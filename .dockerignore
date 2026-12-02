@@ -1,0 +1,6 @@
+**
+!target/
+!target/poc-app.jar
+!target/lib/
+!target/lib/*.jar
+!Dockerfile

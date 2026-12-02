@@ -1,0 +1,97 @@
+name: POC - Snyk policy comparison
+on:
+  workflow_dispatch:
+    inputs:
+      sca_local_id:
+        description: 'ID SCA a ignorar localmente (opcional)'
+        required: false
+        type: string
+      container_local_id:
+        description: 'ID Container a ignorar localmente (opcional)'
+        required: false
+        type: string
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout application
+        uses: actions/checkout@v4
+        with:
+          path: app
+          persist-credentials: false
+      - name: Checkout central policies
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.POLICY_REPO || format('{0}/security-policies-poc', github.repository_owner) }}
+          ref: ${{ vars.POLICY_REF || 'main' }}
+          token: ${{ secrets.POLICY_REPO_TOKEN || github.token }}
+          path: central
+          persist-credentials: false
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Setup Node for Snyk CLI
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install Snyk CLI (official lab option)
+        env:
+          SNYK_CLI_VERSION: ${{ vars.SNYK_CLI_VERSION }}
+        run: |
+          npm install -g "snyk@${SNYK_CLI_VERSION:-latest}"
+          snyk --version
+      - name: Build Maven package
+        working-directory: app
+        run: mvn -B -ntp clean package
+      - name: Build local Docker image
+        working-directory: app
+        env:
+          BASE_IMAGE: ${{ vars.DOCKER_BASE_IMAGE || 'eclipse-temurin:17-jre' }}
+        run: docker build --build-arg "BASE_IMAGE=$BASE_IMAGE" -t "poc-app:$GITHUB_SHA" .
+      - name: Prepare and run comparisons
+        working-directory: app
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+          SNYK_ORG: ${{ vars.SNYK_ORG }}
+          SCA_LOCAL_ID: ${{ inputs.sca_local_id }}
+          CONTAINER_LOCAL_ID: ${{ inputs.container_local_id }}
+        run: bash scripts/scan.sh
+      - name: Upload raw evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: snyk-raw
+          path: app/reports/
+          if-no-files-found: error
+          retention-days: 7
+  consolidation:
+    needs: scan
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download reports
+        uses: actions/download-artifact@v4
+        with:
+          name: snyk-raw
+          path: reports
+      - name: Consolidate and prepare candidate ROP payload
+        env:
+          SCAN_JOB_RESULT: ${{ needs.scan.result }}
+        run: python3 scripts/consolidate.py reports consolidated
+      - name: Upload consolidation evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: consolidation-rop-poc
+          path: consolidated/
+          if-no-files-found: warn
+          retention-days: 7
